@@ -22,6 +22,9 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Accept Android SDK Licenses
+        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -37,6 +40,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete latest -y --cleanup-tag || true
-          gh release create latest ScreenTranslator.apk --title "ScreenTranslator APK" --notes "Pixel 9a Screen Share Overlay Translator"
+          gh release create latest ScreenTranslator.apk --title "ScreenTranslator v2.0 APK" --notes "Pixel 9a Full-Screen Auto Translator v2.0"
 
-# build-ts: 1798697759950
+# build-ts: 1798705594486
