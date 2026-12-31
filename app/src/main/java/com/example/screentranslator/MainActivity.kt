@@ -17,11 +17,13 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.hardware.input.InputManager
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -32,9 +34,10 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
-import android.text.InputType
-import android.text.TextUtils
-import android.util.Base64
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
@@ -43,183 +46,331 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.EditText
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import org.json.JSONArray
-import org.json.JSONObject
 import java.io.BufferedReader
-import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-data class RoiRatio(val x: Float, val y: Float, val w: Float, val h: Float)
+data class DetectedRegion(
+    val english: String,
+    val screenRect: RectF,
+    val lineCount: Int
+)
 
-data class LensResult(
-    val hasText: Boolean,
+data class TranslatedOverlayItem(
     val japanese: String,
-    val wordsSummary: String
+    val screenRect: RectF,
+    val lineCount: Int
 )
 
 class Prefs(context: Context) {
-    private val sp = context.getSharedPreferences("screen_translator_prefs", Context.MODE_PRIVATE)
+    private val sp = context.getSharedPreferences("screen_translator_v2_prefs", Context.MODE_PRIVATE)
 
-    var apiKey: String
-        get() = sp.getString("api_key", "") ?: ""
-        set(v) = sp.edit().putString("api_key", v.trim()).apply()
-
-    var roi: RoiRatio
-        get() = RoiRatio(
-            sp.getFloat("rx", 0.10f),
-            sp.getFloat("ry", 0.58f),
-            sp.getFloat("rw", 0.80f),
-            sp.getFloat("rh", 0.32f)
-        )
-        set(r) {
-            sp.edit()
-                .putFloat("rx", r.x.coerceIn(0f, 0.9f))
-                .putFloat("ry", r.y.coerceIn(0f, 0.9f))
-                .putFloat("rw", r.w.coerceIn(0.1f, 1f))
-                .putFloat("rh", r.h.coerceIn(0.08f, 1f))
-                .apply()
-        }
+    var hideBarOnStart: Boolean
+        get() = sp.getBoolean("hide_bar_on_start", false)
+        set(v) = sp.edit().putBoolean("hide_bar_on_start", v).apply()
 }
 
-object GeminiLensClient {
-    private val MODELS = arrayOf("gemini-2.5-flash", "gemini-2.0-flash")
+object EnglishFilter {
+    private val COMMON_TWO_LETTER = setOf(
+        "go", "no", "ok", "on", "up", "to", "in", "of", "at", "by",
+        "my", "we", "he", "it", "is", "be", "do", "or", "if", "so",
+        "hp", "mp", "ap", "xp", "lv"
+    )
 
-    fun translate(bitmap: Bitmap, apiKey: String): Result<LensResult> {
-        if (apiKey.isBlank()) {
-            return Result.failure(IllegalStateException("APIキーが未設定です"))
+    private val CONNECTORS = setOf(
+        "of", "to", "the", "a", "an", "and", "or", "in", "on",
+        "for", "with", "that", "which", "by", "from", "at", "as", "is", "are"
+    )
+
+    private fun isAsciiLetter(c: Char): Boolean = (c in 'a'..'z') || (c in 'A'..'Z')
+
+    private fun isVowel(c: Char): Boolean {
+        return when (c.lowercaseChar()) {
+            'a', 'e', 'i', 'o', 'u', 'y' -> true
+            else -> false
         }
-
-        val scaled = scaleDown(bitmap, 1200)
-        val b64 = ByteArrayOutputStream().use { bos ->
-            scaled.compress(Bitmap.CompressFormat.JPEG, 82, bos)
-            Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
-        }
-        if (scaled !== bitmap) scaled.recycle()
-
-        val sysPrompt = """
-            画像内の英語テキストを読み取り、Googleレンズのようにシンプルで自然な日本語に翻訳してください。
-            あわせて画面内の主な英単語・熟語の意味も抽出してください。英語が無い場合は hasText を false にしてください。
-            必ず以下のJSON形式のみで返答してください:
-            {
-              "hasText": true,
-              "japanese": "全体の自然な日本語訳",
-              "words": [
-                {"word": "英単語", "meaning": "意味"}
-              ]
-            }
-        """.trimIndent()
-
-        val reqJson = JSONObject().apply {
-            put("systemInstruction", JSONObject().apply {
-                put("parts", JSONArray().put(JSONObject().put("text", sysPrompt)))
-            })
-            put("contents", JSONArray().put(JSONObject().apply {
-                put("role", "user")
-                put("parts", JSONArray().apply {
-                    put(JSONObject().put("text", "画像内の英語を翻訳し、主な英単語の意味を出力してください。"))
-                    put(JSONObject().put("inlineData", JSONObject().apply {
-                        put("mimeType", "image/jpeg")
-                        put("data", b64)
-                    }))
-                })
-            }))
-            put("generationConfig", JSONObject().apply {
-                put("responseMimeType", "application/json")
-                put("temperature", 0.1)
-            })
-        }
-
-        var lastErr: Exception? = null
-        for (model in MODELS) {
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + apiKey
-            var conn: HttpURLConnection? = null
-            try {
-                conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 10000
-                    readTimeout = 16000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                }
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
-                    it.write(reqJson.toString())
-                }
-                val code = conn.responseCode
-                if (code == 404) continue
-                val body = if (code in 200..299) {
-                    BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                } else {
-                    val err = conn.errorStream?.let {
-                        BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() }
-                    } ?: ""
-                    throw RuntimeException("HTTP " + code + ": " + err.take(90))
-                }
-
-                val text = JSONObject(body)
-                    .optJSONArray("candidates")?.optJSONObject(0)
-                    ?.optJSONObject("content")?.optJSONArray("parts")
-                    ?.optJSONObject(0)?.optString("text", "") ?: ""
-
-                val clean = text.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-                val parsed = JSONObject(clean)
-                val wordsArr = parsed.optJSONArray("words") ?: JSONArray()
-                val wordsBuilder = StringBuilder()
-                for (i in 0 until min(wordsArr.length(), 8)) {
-                    val obj = wordsArr.optJSONObject(i) ?: continue
-                    val w = obj.optString("word", "").trim()
-                    val m = obj.optString("meaning", "").trim()
-                    if (w.isNotEmpty() && m.isNotEmpty()) {
-                        if (wordsBuilder.isNotEmpty()) wordsBuilder.append("  /  ")
-                        wordsBuilder.append(w).append(": ").append(m)
-                    }
-                }
-
-                return Result.success(
-                    LensResult(
-                        hasText = parsed.optBoolean("hasText", false),
-                        japanese = parsed.optString("japanese", "").trim(),
-                        wordsSummary = wordsBuilder.toString()
-                    )
-                )
-            } catch (e: Exception) {
-                lastErr = e
-            } finally {
-                conn?.disconnect()
-            }
-        }
-        return Result.failure(lastErr ?: RuntimeException("通信エラー"))
     }
 
-    private fun scaleDown(src: Bitmap, maxSide: Int): Bitmap {
-        val longest = max(src.width, src.height)
-        if (longest <= maxSide) return src
-        val r = maxSide.toFloat() / longest.toFloat()
-        return Bitmap.createScaledBitmap(
-            src,
-            max(24, (src.width * r).roundToInt()),
-            max(24, (src.height * r).roundToInt()),
-            true
-        )
+    fun isGenuineEnglish(raw: String): Boolean {
+        val text = raw.trim()
+        if (text.length < 2) return false
+
+        val lower = text.lowercase(Locale.ROOT)
+        if (!lower.contains(' ')) {
+            if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("www.") ||
+                lower.endsWith(".com") || lower.endsWith(".info") || lower.endsWith(".net") ||
+                lower.endsWith(".org") || lower.endsWith(".jp")
+            ) {
+                return false
+            }
+        }
+
+        var nonSpace = 0
+        var letters = 0
+        var validWordCount = 0
+        val currentWord = StringBuilder()
+
+        fun flushWord() {
+            if (currentWord.isEmpty()) return
+            val w = currentWord.toString()
+            currentWord.setLength(0)
+            val wl = w.lowercase(Locale.ROOT)
+            if (w.length == 2 && COMMON_TWO_LETTER.contains(wl)) {
+                validWordCount++
+                return
+            }
+            if (w.length >= 3) {
+                var hasV = false
+                var hasC = false
+                var allNoise = true
+                for (ch in wl) {
+                    if (isVowel(ch)) hasV = true else hasC = true
+                    if (ch != 'i' && ch != 'l') allNoise = false
+                }
+                if (hasV && hasC && !allNoise) {
+                    validWordCount++
+                }
+            }
+        }
+
+        for (ch in text) {
+            if (ch != ' ') nonSpace++
+            if (isAsciiLetter(ch)) {
+                letters++
+                currentWord.append(ch)
+            } else {
+                flushWord()
+            }
+        }
+        flushWord()
+
+        if (validWordCount == 0 || nonSpace == 0) return false
+        val ratio = letters.toFloat() / nonSpace.toFloat()
+        return if (nonSpace <= 8) ratio >= 0.35f else ratio >= 0.48f
+    }
+
+    fun extractRegions(visionText: Text, scaleBack: Float, minTopPx: Float, excludeRect: RectF?): List<DetectedRegion> {
+        val results = ArrayList<DetectedRegion>()
+
+        for (block in visionText.textBlocks) {
+            val lines = block.lines
+            if (lines.isEmpty()) continue
+
+            var accText = ""
+            var accBox: Rect? = null
+            var accLines = 0
+
+            fun flushAcc() {
+                val cleaned = accText.trim()
+                val box = accBox
+                if (box != null && cleaned.isNotEmpty() && isGenuineEnglish(cleaned)) {
+                    val sr = RectF(
+                        box.left * scaleBack,
+                        box.top * scaleBack,
+                        box.right * scaleBack,
+                        box.bottom * scaleBack
+                    )
+                    if (sr.top >= minTopPx && sr.width() >= 18f && sr.height() >= 10f) {
+                        val overlapsPanel = excludeRect != null && RectF.intersects(sr, excludeRect)
+                        if (!overlapsPanel) {
+                            results.add(DetectedRegion(cleaned, sr, max(1, accLines)))
+                        }
+                    }
+                }
+                accText = ""
+                accBox = null
+                accLines = 0
+            }
+
+            for (line in lines) {
+                val lt = line.text.trim()
+                val lb = line.boundingBox ?: continue
+                if (lt.isEmpty()) continue
+
+                if (accText.isEmpty()) {
+                    accText = lt
+                    accBox = Rect(lb)
+                    accLines = 1
+                } else {
+                    val lastWord = accText.substringAfterLast(' ').lowercase(Locale.ROOT).trimEnd(',', ';')
+                    val endsOpen = accText.endsWith(",") || accText.endsWith("-") || CONNECTORS.contains(lastWord)
+                    val nextLower = lt.firstOrNull()?.isLowerCase() == true
+                    val longContinuation = accText.length >= 32 &&
+                        !accText.endsWith(".") && !accText.endsWith("!") && !accText.endsWith("?")
+
+                    if (endsOpen || nextLower || longContinuation) {
+                        accText = accText + " " + lt
+                        accBox?.union(lb)
+                        accLines++
+                    } else {
+                        flushAcc()
+                        accText = lt
+                        accBox = Rect(lb)
+                        accLines = 1
+                    }
+                }
+            }
+            flushAcc()
+        }
+        return results
+    }
+}
+
+object AutoTranslationEngine {
+    private val cache = LruCache<String, String>(600)
+
+    @Synchronized
+    private fun getCached(key: String): String? = cache.get(key)
+
+    @Synchronized
+    private fun putCached(key: String, value: String) {
+        cache.put(key, value)
+    }
+
+    fun translateAll(
+        inputs: List<String>,
+        mlTranslator: Translator?,
+        mlReady: Boolean
+    ): Map<String, String> {
+        val out = HashMap<String, String>()
+        val uncached = ArrayList<String>()
+
+        for (raw in inputs) {
+            val k = raw.trim()
+            if (k.isEmpty()) continue
+            val hit = getCached(k)
+            if (hit != null) {
+                out[k] = hit
+            } else if (!uncached.contains(k)) {
+                uncached.add(k)
+            }
+        }
+
+        if (uncached.isEmpty()) return out
+
+        for (chunk in uncached.chunked(8)) {
+            if (chunk.size == 1) {
+                val single = chunk[0]
+                val gtx = fetchGoogleGtx(single)
+                if (!gtx.isNullOrBlank()) {
+                    putCached(single, gtx)
+                    out[single] = gtx
+                }
+            } else {
+                val joined = chunk.joinToString("\n")
+                val batchRes = fetchGoogleGtx(joined)
+                val split = batchRes?.split("\n")?.map { it.trim() }
+                if (split != null && split.size == chunk.size) {
+                    for (i in chunk.indices) {
+                        if (split[i].isNotEmpty()) {
+                            putCached(chunk[i], split[i])
+                            out[chunk[i]] = split[i]
+                        }
+                    }
+                } else {
+                    for (item in chunk) {
+                        val gtx = fetchGoogleGtx(item)
+                        if (!gtx.isNullOrBlank()) {
+                            putCached(item, gtx)
+                            out[item] = gtx
+                        }
+                    }
+                }
+            }
+        }
+
+        if (mlReady && mlTranslator != null) {
+            for (item in uncached) {
+                if (!out.containsKey(item)) {
+                    val localJa = translateWithMlKit(mlTranslator, item)
+                    if (!localJa.isNullOrBlank()) {
+                        putCached(item, localJa)
+                        out[item] = localJa
+                    }
+                }
+            }
+        }
+
+        return out
+    }
+
+    private fun fetchGoogleGtx(query: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ja&dt=t&q=" + encoded
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4500
+                readTimeout = 6500
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+            if (conn.responseCode !in 200..299) return null
+            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            val root = JSONArray(body)
+            val segs = root.optJSONArray(0) ?: return null
+            val sb = StringBuilder()
+            for (i in 0 until segs.length()) {
+                val seg = segs.optJSONArray(i) ?: continue
+                sb.append(seg.optString(0, ""))
+            }
+            sb.toString().trim().ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun translateWithMlKit(translator: Translator, text: String): String? {
+        val latch = CountDownLatch(1)
+        var translated: String? = null
+        translator.translate(text)
+            .addOnSuccessListener { res ->
+                translated = res
+                latch.countDown()
+            }
+            .addOnFailureListener {
+                latch.countDown()
+            }
+        try {
+            latch.await(4, TimeUnit.SECONDS)
+        } catch (_: Exception) {
+        }
+        return translated?.trim()
     }
 }
 
 class MainActivity : Activity() {
     private lateinit var prefs: Prefs
     private lateinit var permBadge: TextView
-    private lateinit var apiInput: EditText
+    private lateinit var runningBadge: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -234,22 +385,21 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        updateBadge()
+        updateBadges()
     }
 
-    private fun updateBadge() {
+    private fun updateBadges() {
         if (!::permBadge.isInitialized) return
         val ok = Settings.canDrawOverlays(this)
         permBadge.text = if (ok) "● 重ねて表示の権限: 許可済み" else "▲ 重ねて表示の権限: 未許可（ステップ1を押してください）"
         permBadge.setTextColor(Color.parseColor(if (ok) "#34D399" else "#38BDF8"))
+
+        val active = OverlayService.isRunning
+        runningBadge.text = if (active) "● 現在：画面全体の自動翻訳が稼働中" else "○ 現在：停止中"
+        runningBadge.setTextColor(Color.parseColor(if (active) "#34D399" else "#94A3B8"))
     }
 
     private fun startScreenCaptureFlow() {
-        prefs.apiKey = apiInput.text.toString()
-        if (prefs.apiKey.isBlank()) {
-            Toast.makeText(this, "先にGemini APIキーを入力してください", Toast.LENGTH_LONG).show()
-            return
-        }
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(this, "先にステップ1で「他のアプリの上に重ねて表示」をONにしてください", Toast.LENGTH_LONG).show()
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName)))
@@ -268,7 +418,12 @@ class MainActivity : Activity() {
                 putExtra(OverlayService.EXTRA_DATA, data)
             }
             startForegroundService(intent)
-            Toast.makeText(this, "起動しました！XStreamingを開いてください", Toast.LENGTH_SHORT).show()
+            val msg = if (prefs.hideBarOnStart) {
+                "バー非表示で自動翻訳を開始しました（通知欄からいつでも操作・終了できます）"
+            } else {
+                "画面全体の自動翻訳を開始しました！"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             moveTaskToBack(true)
         }
     }
@@ -285,62 +440,80 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "画面翻訳"
+            text = "画面翻訳 v2.0"
             setTextColor(Color.parseColor("#F8FAFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             typeface = Typeface.DEFAULT_BOLD
         })
         root.addView(TextView(this).apply {
-            text = "XStreaming プレイ中の英語・英単語をその場でシンプル翻訳"
+            text = "APIキー不要・画面全体の英語を自動で日本語に重ねて表示"
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(0, dp(4), 0, dp(18))
+            setPadding(0, dp(4), 0, dp(10))
         })
 
-        // APIキーカード
-        val apiCard = card()
-        apiCard.addView(labelTitle("Gemini APIキー"))
-        apiInput = EditText(this).apply {
-            hint = "AIzaSy..."
-            setHintTextColor(Color.parseColor("#475569"))
-            setText(prefs.apiKey)
-            setTextColor(Color.parseColor("#F8FAFC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            background = box("#090D16", "#334155", dp(10))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+        runningBadge = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(14))
         }
-        apiCard.addView(apiInput, mb(dp(8)))
-        apiCard.addView(btn("APIキーを保存", "#1E293B", "#38BDF8", false) {
-            prefs.apiKey = apiInput.text.toString()
-            Toast.makeText(this, "保存しました", Toast.LENGTH_SHORT).show()
-        })
-        root.addView(apiCard, mb(dp(16)))
+        root.addView(runningBadge)
 
-        // 起動カード
         val startCard = card()
-        startCard.addView(labelTitle("オーバーレイ起動"))
+        startCard.addView(labelTitle("画面全体の自動翻訳"))
+
         permBadge = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setPadding(0, dp(2), 0, dp(10))
         }
         startCard.addView(permBadge)
 
+        val hideCheck = CheckBox(this).apply {
+            text = "起動時から上部の操作バーを非表示にする"
+            isChecked = prefs.hideBarOnStart
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.hideBarOnStart = checked
+            }
+        }
+        startCard.addView(hideCheck, mb(dp(12)))
+
         startCard.addView(btn("ステップ1: 「他のアプリの上に重ねて表示」を許可", "#1E293B", "#E2E8F0", false) {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName)))
         }, mb(dp(10)))
 
-        startCard.addView(btn("ステップ2: 画面共有翻訳をスタート", "#38BDF8", "#090D16", true) {
+        startCard.addView(btn("ステップ2: 画面全体の自動翻訳をスタート", "#38BDF8", "#090D16", true) {
             startScreenCaptureFlow()
         }, mb(dp(10)))
 
-        startCard.addView(btn("オーバーレイを終了する", "#3F1D28", "#FDA4AF", false) {
+        startCard.addView(btn("上部バーの表示 / 非表示を切り替え", "#1E293B", "#7DD3FC", false) {
+            if (OverlayService.isRunning) {
+                startService(Intent(this, OverlayService::class.java).apply {
+                    action = OverlayService.ACTION_TOGGLE_BAR
+                })
+                moveTaskToBack(true)
+            } else {
+                Toast.makeText(this, "先に自動翻訳をスタートしてください", Toast.LENGTH_SHORT).show()
+            }
+        }, mb(dp(10)))
+
+        startCard.addView(btn("自動翻訳を終了する", "#3F1D28", "#FDA4AF", false) {
             stopService(Intent(this, OverlayService::class.java))
+            updateBadges()
             Toast.makeText(this, "終了しました", Toast.LENGTH_SHORT).show()
         })
+
+        startCard.addView(TextView(this).apply {
+            text = "※上部バーの「隠す」を押すと画面からバーが完全に消え、邪魔になりません。バーを戻したい時や終了したい時は、スマホ画面を上から下にスワイプして通知欄の「バー表示」「終了」を押してください。"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, dp(12), 0, 0)
+        })
+
         root.addView(startCard)
 
-        updateBadge()
+        updateBadges()
         return scroll
     }
 
@@ -353,9 +526,9 @@ class MainActivity : Activity() {
     private fun labelTitle(t: String) = TextView(this).apply {
         text = t
         setTextColor(Color.parseColor("#38BDF8"))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
         typeface = Typeface.DEFAULT_BOLD
-        setPadding(0, 0, 0, dp(8))
+        setPadding(0, 0, 0, dp(6))
     }
 
     private fun btn(t: String, bg: String, fg: String, bold: Boolean, click: () -> Unit) = Button(this).apply {
@@ -387,9 +560,16 @@ class OverlayService : Service() {
     companion object {
         const val ACTION_START = "START_OVERLAY"
         const val ACTION_STOP = "STOP_OVERLAY"
+        const val ACTION_TOGGLE_BAR = "TOGGLE_BAR"
+        const val ACTION_TOGGLE_AUTO = "TOGGLE_AUTO"
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
-        private const val CH_ID = "screen_trans_ch"
+        private const val CH_ID = "screen_trans_v2_ch"
+        private const val NOTIF_ID = 9002
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
     }
 
     private lateinit var prefs: Prefs
@@ -398,41 +578,51 @@ class OverlayService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
 
+    private lateinit var recognizer: TextRecognizer
+    private var mlTranslator: Translator? = null
+    @Volatile private var mlModelReady = false
+
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var reader: ImageReader? = null
     private var capW = 0
     private var capH = 0
 
+    private var lensView: LensOverlayView? = null
     private var panelView: View? = null
     private var panelParams: WindowManager.LayoutParams? = null
-    private var roiView: SimpleRoiView? = null
-    private var roiParams: WindowManager.LayoutParams? = null
-
-    private lateinit var jpText: TextView
-    private lateinit var wordsText: TextView
-    private lateinit var statusText: TextView
     private lateinit var autoBtn: TextView
-    private lateinit var frameBtn: TextView
-    private lateinit var bodyBox: LinearLayout
 
-    private var autoMode = false
-    private var editFrameMode = false
-    private var collapsed = false
+    private var autoMode = true
+    private var barHidden = false
     @Volatile private var busy = false
-    private var lastSig: FloatArray? = null
+    @Volatile private var lastCleanSig: FloatArray? = null
+    @Volatile private var lastCompositedSig: FloatArray? = null
+    @Volatile private var hasVisibleLabels = false
 
     private val autoLoop = object : Runnable {
         override fun run() {
             if (!autoMode) return
-            captureAndTranslate(true)
-            handler.postDelayed(this, 2600L)
+            scanAndTranslateTick()
+            handler.postDelayed(this, 1400L)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         prefs = Prefs(this)
+
+        recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(TranslateLanguage.ENGLISH)
+            .setTargetLanguage(TranslateLanguage.JAPANESE)
+            .build()
+        val client = Translation.getClient(options)
+        mlTranslator = client
+        client.downloadModelIfNeeded(DownloadConditions.Builder().build())
+            .addOnSuccessListener { mlModelReady = true }
+
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
             NotificationChannel(CH_ID, "画面翻訳オーバーレイ", NotificationManager.IMPORTANCE_LOW)
@@ -450,16 +640,35 @@ class OverlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_BAR -> {
+                if (projection != null) {
+                    setBarHiddenState(!barHidden)
+                } else {
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_AUTO -> {
+                if (projection != null) {
+                    setAutoModeState(!autoMode)
+                } else {
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
         }
 
+        barHidden = prefs.hideBarOnStart
         val notif = buildNotif()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(9001, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {
-            startForeground(9001, notif)
+            startForeground(NOTIF_ID, notif)
         }
 
         if (intent?.action == ACTION_START) {
@@ -473,6 +682,8 @@ class OverlayService : Service() {
             if (code == Activity.RESULT_OK && data != null) {
                 initProjection(code, data)
                 initOverlayViews()
+                setBarHiddenState(prefs.hideBarOnStart, showToastMsg = false)
+                setAutoModeState(true)
             } else {
                 stopSelf()
             }
@@ -482,9 +693,9 @@ class OverlayService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        clearDisplayedLabels()
         handler.postDelayed({
             resizeProjection()
-            syncRoiBounds()
         }, 250L)
     }
 
@@ -508,7 +719,7 @@ class OverlayService : Service() {
         val ir = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
         reader = ir
         virtualDisplay = mp.createVirtualDisplay(
-            "ScreenTransCap", capW, capH, dpi,
+            "ScreenTransV2Cap", capW, capH, dpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             ir.surface, null, handler
         )
@@ -522,7 +733,8 @@ class OverlayService : Service() {
         if (nw == capW && nh == capH) return
         capW = nw
         capH = nh
-        lastSig = null
+        lastCleanSig = null
+        lastCompositedSig = null
         val old = reader
         val ir = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
         reader = ir
@@ -531,92 +743,187 @@ class OverlayService : Service() {
         old?.close()
     }
 
-    private fun captureAndTranslate(isAuto: Boolean) {
-        if (busy) return
-        val ir = reader ?: return
-        val img = try { ir.acquireLatestImage() } catch (_: Exception) { null }
-        if (img == null) {
-            if (!isAuto) setStatus("画面フレーム準備中...もう一度押してください")
-            return
+    private fun acquireCleanBitmap(): Bitmap? {
+        val ir = reader ?: return null
+        val img = try { ir.acquireLatestImage() } catch (_: Exception) { null } ?: return null
+        return try {
+            val iw = img.width
+            val ih = img.height
+            val plane = img.planes[0]
+            val buf = plane.buffer
+            val ps = plane.pixelStride
+            val padPixels = max(0, (plane.rowStride - ps * iw) / ps)
+
+            val padded = Bitmap.createBitmap(iw + padPixels, ih, Bitmap.Config.ARGB_8888)
+            buf.rewind()
+            padded.copyPixelsFromBuffer(buf)
+            img.close()
+
+            if (padPixels > 0) {
+                val exact = Bitmap.createBitmap(padded, 0, 0, iw, ih)
+                padded.recycle()
+                exact
+            } else {
+                padded
+            }
+        } catch (_: Exception) {
+            try { img.close() } catch (_: Exception) {}
+            null
         }
+    }
+
+    private fun getPanelScreenRect(): RectF? {
+        val pv = panelView ?: return null
+        if (barHidden || pv.visibility != View.VISIBLE) return null
+        val loc = IntArray(2)
+        pv.getLocationOnScreen(loc)
+        return RectF(
+            loc[0].toFloat(),
+            loc[1].toFloat(),
+            (loc[0] + pv.width).toFloat(),
+            (loc[1] + pv.height).toFloat()
+        )
+    }
+
+    private fun scanAndTranslateTick() {
+        if (busy || !autoMode) return
+        val peekBmp = acquireCleanBitmap() ?: return
 
         busy = true
-        if (!isAuto) setStatus("読み取り・翻訳中...")
-        val roi = prefs.roi
-        val key = prefs.apiKey
+        val panelRect = getPanelScreenRect()
+        val isPortrait = capH > capW
+        val statusBarCutoff = if (isPortrait) dp(28).toFloat() else dp(6).toFloat()
 
         executor.execute {
-            var full: Bitmap? = null
-            var crop: Bitmap? = null
+            var targetBmp: Bitmap? = peekBmp
+            var ocrBmp: Bitmap? = null
             try {
-                val iw = img.width
-                val ih = img.height
-                val plane = img.planes[0]
-                val buf = plane.buffer
-                val ps = plane.pixelStride
-                val pad = plane.rowStride - ps * iw
+                val nowSig = signature32(peekBmp)
 
-                full = Bitmap.createBitmap(iw + pad / ps, ih, Bitmap.Config.ARGB_8888)
-                buf.rewind()
-                full.copyPixelsFromBuffer(buf)
-                img.close()
+                if (hasVisibleLabels) {
+                    val compSig = lastCompositedSig
+                    if (compSig == null) {
+                        lastCompositedSig = nowSig
+                        return@execute
+                    }
+                    if (sigDiff(nowSig, compSig) < 4.2f) {
+                        return@execute
+                    }
 
-                val cx = ((roi.x * iw).roundToInt() + 4).coerceIn(0, max(0, iw - 32))
-                val cy = ((roi.y * ih).roundToInt() + 4).coerceIn(0, max(0, ih - 32))
-                val cw = ((roi.w * iw).roundToInt() - 8).coerceIn(24, iw - cx)
-                val ch = ((roi.h * ih).roundToInt() - 8).coerceIn(24, ih - cy)
+                    // 画面が切り替わったため古い訳ラベルを一旦クリアしてクリーンなフレームを取得
+                    val clearLatch = CountDownLatch(1)
+                    handler.post {
+                        lensView?.setItems(emptyList())
+                        hasVisibleLabels = false
+                        lastCompositedSig = null
+                        clearLatch.countDown()
+                    }
+                    clearLatch.await(1, TimeUnit.SECONDS)
+                    Thread.sleep(110)
 
-                crop = Bitmap.createBitmap(full, cx, cy, cw, ch)
-                full.recycle()
-                full = null
+                    var freshBmp = acquireCleanBitmap()
+                    if (freshBmp == null) {
+                        Thread.sleep(65)
+                        freshBmp = acquireCleanBitmap()
+                    }
+                    if (freshBmp != null) {
+                        peekBmp.recycle()
+                        targetBmp = freshBmp
+                    }
+                } else {
+                    val prevClean = lastCleanSig
+                    if (prevClean != null && sigDiff(nowSig, prevClean) < 3.5f) {
+                        return@execute
+                    }
+                }
 
-                val sig = signature(crop)
-                if (isAuto && lastSig != null && sigDiff(sig, lastSig!!) < 6f) {
-                    busy = false
+                val src = targetBmp ?: return@execute
+                lastCleanSig = signature32(src)
+
+                val longest = max(src.width, src.height)
+                val maxOcrSide = 1360
+                val scale = if (longest > maxOcrSide) maxOcrSide.toFloat() / longest.toFloat() else 1f
+                val bitmapForOcr: Bitmap = if (scale < 1f) {
+                    Bitmap.createScaledBitmap(
+                        src,
+                        max(32, (src.width * scale).roundToInt()),
+                        max(32, (src.height * scale).roundToInt()),
+                        true
+                    )
+                } else {
+                    src
+                }
+                ocrBmp = bitmapForOcr
+                val scaleBack = 1f / scale
+
+                val ocrLatch = CountDownLatch(1)
+                var visionResult: Text? = null
+                recognizer.process(InputImage.fromBitmap(bitmapForOcr, 0))
+                    .addOnSuccessListener { res ->
+                        visionResult = res
+                        ocrLatch.countDown()
+                    }
+                    .addOnFailureListener {
+                        ocrLatch.countDown()
+                    }
+                ocrLatch.await(6, TimeUnit.SECONDS)
+
+                val vt = visionResult ?: return@execute
+                val regions = EnglishFilter.extractRegions(vt, scaleBack, statusBarCutoff, panelRect)
+
+                if (regions.isEmpty()) {
+                    handler.post { clearDisplayedLabels() }
                     return@execute
                 }
 
-                val res = GeminiLensClient.translate(crop, key)
-                handler.post {
-                    res.onSuccess { item ->
-                        lastSig = sig
-                        if (!item.hasText || item.japanese.isBlank()) {
-                            if (!isAuto) setStatus("枠内に英語が見つかりませんでした")
-                            return@onSuccess
-                        }
-                        if (collapsed) {
-                            collapsed = false
-                            bodyBox.visibility = View.VISIBLE
-                        }
-                        jpText.text = item.japanese
-                        if (item.wordsSummary.isNotBlank()) {
-                            wordsText.text = item.wordsSummary
-                            wordsText.visibility = View.VISIBLE
-                        } else {
-                            wordsText.visibility = View.GONE
-                        }
-                        setStatus(if (autoMode) "● 自動翻訳中" else "翻訳完了")
-                    }.onFailure { e ->
-                        setStatus("エラー: " + (e.message ?: "").take(45))
+                val translations = AutoTranslationEngine.translateAll(
+                    regions.map { it.english },
+                    mlTranslator,
+                    mlModelReady
+                )
+
+                val overlayItems = ArrayList<TranslatedOverlayItem>()
+                for (r in regions) {
+                    val ja = translations[r.english]?.trim() ?: continue
+                    if (ja.isNotEmpty() && ja.lowercase(Locale.ROOT) != r.english.lowercase(Locale.ROOT)) {
+                        overlayItems.add(TranslatedOverlayItem(ja, r.screenRect, r.lineCount))
                     }
                 }
-            } catch (e: Exception) {
-                try { img.close() } catch (_: Exception) {}
-                handler.post { setStatus("解析エラー") }
+
+                if (!autoMode) return@execute
+
+                handler.post {
+                    if (overlayItems.isEmpty()) {
+                        clearDisplayedLabels()
+                    } else {
+                        lastCompositedSig = null
+                        hasVisibleLabels = true
+                        lensView?.setItems(overlayItems)
+                    }
+                }
+            } catch (_: Exception) {
             } finally {
-                full?.recycle()
-                crop?.recycle()
+                if (ocrBmp != null && ocrBmp !== targetBmp) {
+                    ocrBmp.recycle()
+                }
+                targetBmp?.recycle()
                 busy = false
             }
         }
     }
 
-    private fun signature(bmp: Bitmap): FloatArray {
-        val t = Bitmap.createScaledBitmap(bmp, 20, 20, true)
-        val px = IntArray(400)
-        t.getPixels(px, 0, 20, 0, 0, 20, 20)
+    private fun clearDisplayedLabels() {
+        hasVisibleLabels = false
+        lastCompositedSig = null
+        lensView?.setItems(emptyList())
+    }
+
+    private fun signature32(bmp: Bitmap): FloatArray {
+        val t = Bitmap.createScaledBitmap(bmp, 32, 32, true)
+        val px = IntArray(1024)
+        t.getPixels(px, 0, 32, 0, 0, 32, 32)
         if (t !== bmp) t.recycle()
-        return FloatArray(400) { i ->
+        return FloatArray(1024) { i ->
             val c = px[i]
             0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) + 0.114f * (c and 0xFF)
         }
@@ -629,199 +936,130 @@ class OverlayService : Service() {
     }
 
     private fun initOverlayViews() {
-        if (panelView != null) return
-        val (sw, sh, _) = metrics()
-        val r = prefs.roi
+        if (lensView != null) return
 
-        val rv = SimpleRoiView(uiCtx)
-        val rp = WindowManager.LayoutParams(
-            (r.w * sw).roundToInt().coerceAtLeast(dp(80)),
-            (r.h * sh).roundToInt().coerceAtLeast(dp(48)),
+        // Android 12+ (Pixel 9a) のタッチ貫通セキュリティ仕様を満たす安全なウィンドウ不透明度 (< 0.8f)
+        val touchPassAlpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val im = getSystemService(Context.INPUT_SERVICE) as InputManager
+            (im.maximumObscuringOpacityForTouch - 0.03f).coerceIn(0.55f, 0.78f)
+        } else {
+            0.85f
+        }
+
+        val lv = LensOverlayView(uiCtx)
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (r.x * sw).roundToInt()
-            y = (r.y * sh).roundToInt()
+            alpha = touchPassAlpha
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
         }
+        wm.addView(lv, lp)
+        lensView = lv
 
-        rv.onChange = { dx, dy, dw, dh ->
-            val (cw, ch, _) = metrics()
-            rp.width = (rp.width + dw).coerceIn(dp(80), cw)
-            rp.height = (rp.height + dh).coerceIn(dp(46), ch)
-            rp.x = (rp.x + dx).coerceIn(0, max(0, cw - rp.width))
-            rp.y = (rp.y + dy).coerceIn(0, max(0, ch - rp.height))
-            wm.updateViewLayout(rv, rp)
-            prefs.roi = RoiRatio(
-                rp.x.toFloat() / cw, rp.y.toFloat() / ch,
-                rp.width.toFloat() / cw, rp.height.toFloat() / ch
-            )
-            lastSig = null
-        }
-
-        wm.addView(rv, rp)
-        roiView = rv
-        roiParams = rp
-
-        val pv = buildFloatingPanel()
+        val pv = buildCompactTopBar()
         val pp = WindowManager.LayoutParams(
-            min(dp(390), (sw * 0.86f).roundToInt()),
+            WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(14)
-            y = dp(16)
+            x = dp(12)
+            y = dp(38)
         }
         wm.addView(pv, pp)
         panelView = pv
         panelParams = pp
     }
 
-    private fun buildFloatingPanel(): View {
-        val root = LinearLayout(uiCtx).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
-                setColor(Color.argb(230, 15, 23, 42))
-                setStroke(dp(1), Color.parseColor("#38BDF8"))
-            }
-            setPadding(dp(10), dp(8), dp(10), dp(10))
-        }
-
+    private fun buildCompactTopBar(): View {
         val bar = LinearLayout(uiCtx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(99).toFloat()
+                setColor(Color.argb(225, 15, 23, 42))
+                setStroke(dp(1), Color.parseColor("#38BDF8"))
+            }
+            setPadding(dp(8), dp(5), dp(8), dp(5))
         }
 
         val drag = TextView(uiCtx).apply {
-            text = "≡ 訳"
+            text = "≡"
             setTextColor(Color.parseColor("#38BDF8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(4), dp(4), dp(8), dp(4))
+            setPadding(dp(6), dp(2), dp(8), dp(2))
         }
         attachDrag(drag)
         bar.addView(drag)
 
-        bar.addView(chip("翻訳", "#38BDF8", "#090D16", true) {
-            captureAndTranslate(false)
-        }, gap())
-
-        autoBtn = chip("自動:OFF", "#1E293B", "#E2E8F0", false) {
-            toggleAuto()
+        autoBtn = chip("● 自動訳中", "#065F46", "#ECFDF5", true) {
+            setAutoModeState(!autoMode)
         }
         bar.addView(autoBtn, gap())
 
-        frameBtn = chip("枠調整", "#1E293B", "#E2E8F0", false) {
-            toggleFrameEdit()
-        }
-        bar.addView(frameBtn, gap())
+        bar.addView(chip("バーを隠す", "#1E293B", "#E2E8F0", false) {
+            setBarHiddenState(true, showToastMsg = true)
+        }, gap())
 
-        bar.addView(View(uiCtx), LinearLayout.LayoutParams(0, dp(1), 1f))
+        bar.addView(chip("×", "#3F1D28", "#FDA4AF", false) {
+            stopSelf()
+        })
 
-        val minBtn = chip("－", "#1E293B", "#CBD5E1", false) {}
-        minBtn.setOnClickListener {
-            collapsed = !collapsed
-            bodyBox.visibility = if (collapsed) View.GONE else View.VISIBLE
-            minBtn.text = if (collapsed) "＋" else "－"
-        }
-        bar.addView(minBtn, gap())
-
-        bar.addView(chip("×", "#3F1D28", "#FDA4AF", false) { stopSelf() })
-        root.addView(bar)
-
-        bodyBox = LinearLayout(uiCtx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(2), dp(7), dp(2), 0)
-        }
-
-        jpText = TextView(uiCtx).apply {
-            text = "水色の枠に英語を合わせて「翻訳」をタップ"
-            setTextColor(Color.parseColor("#F8FAFC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setLineSpacing(dp(2).toFloat(), 1.15f)
-            maxLines = 7
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        bodyBox.addView(jpText)
-
-        wordsText = TextView(uiCtx).apply {
-            setTextColor(Color.parseColor("#7DD3FC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(0, dp(5), 0, 0)
-            maxLines = 4
-            ellipsize = TextUtils.TruncateAt.END
-            visibility = View.GONE
-        }
-        bodyBox.addView(wordsText)
-
-        statusText = TextView(uiCtx).apply {
-            text = "待機中（枠はタッチ貫通中）"
-            setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setPadding(0, dp(4), 0, 0)
-        }
-        bodyBox.addView(statusText)
-
-        root.addView(bodyBox)
-        return root
+        return bar
     }
 
-    private fun toggleAuto() {
-        autoMode = !autoMode
+    private fun setBarHiddenState(hide: Boolean, showToastMsg: Boolean = false) {
+        barHidden = hide
+        panelView?.visibility = if (hide) View.GONE else View.VISIBLE
+        lastCompositedSig = null
+        refreshNotification()
+        if (hide && showToastMsg) {
+            Toast.makeText(
+                this,
+                "バーを非表示にしました（通知欄の「バー表示」から戻せます）",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun setAutoModeState(enable: Boolean) {
+        autoMode = enable
         handler.removeCallbacks(autoLoop)
-        if (autoMode) {
-            if (editFrameMode) toggleFrameEdit()
-            autoBtn.text = "自動:ON"
-            autoBtn.background = pill("#065F46", "#10B981")
-            setStatus("● 自動監視を開始しました")
+        if (::autoBtn.isInitialized) {
+            if (enable) {
+                autoBtn.text = "● 自動訳中"
+                autoBtn.background = pill("#065F46", "#10B981")
+            } else {
+                autoBtn.text = "一時停止中"
+                autoBtn.background = pill("#1E293B", "#475569")
+            }
+        }
+        if (enable) {
+            lastCleanSig = null
+            lastCompositedSig = null
             handler.post(autoLoop)
         } else {
-            autoBtn.text = "自動:OFF"
-            autoBtn.background = pill("#1E293B", "#334155")
-            setStatus("自動監視を停止しました")
+            clearDisplayedLabels()
         }
+        refreshNotification()
     }
 
-    private fun toggleFrameEdit() {
-        val rv = roiView ?: return
-        val rp = roiParams ?: return
-        editFrameMode = !editFrameMode
-        rv.editing = editFrameMode
-        rv.invalidate()
-
-        if (editFrameMode) {
-            rp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-            frameBtn.text = "枠固定"
-            frameBtn.background = pill("#0C4A6E", "#38BDF8")
-            setStatus("水色の枠をドラッグで移動・右下●でサイズ変更")
-        } else {
-            rp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-            frameBtn.text = "枠調整"
-            frameBtn.background = pill("#1E293B", "#334155")
-            setStatus("枠を固定しました（ゲーム操作貫通中）")
-        }
-        wm.updateViewLayout(rv, rp)
-    }
-
-    private fun syncRoiBounds() {
-        val rv = roiView ?: return
-        val rp = roiParams ?: return
-        val (sw, sh, _) = metrics()
-        val r = prefs.roi
-        rp.width = (r.w * sw).roundToInt().coerceIn(dp(80), sw)
-        rp.height = (r.h * sh).roundToInt().coerceIn(dp(46), sh)
-        rp.x = (r.x * sw).roundToInt().coerceIn(0, max(0, sw - rp.width))
-        rp.y = (r.y * sh).roundToInt().coerceIn(0, max(0, sh - rp.height))
-        try { wm.updateViewLayout(rv, rp) } catch (_: Exception) {}
+    private fun refreshNotification() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, buildNotif())
     }
 
     private fun attachDrag(handle: View) {
@@ -835,8 +1073,8 @@ class OverlayService : Service() {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val (sw, sh, _) = metrics()
-                    p.x = (sx + (ev.rawX - tx).roundToInt()).coerceIn(0, max(0, sw - dp(100)))
-                    p.y = (sy + (ev.rawY - ty).roundToInt()).coerceIn(0, max(0, sh - dp(50)))
+                    p.x = (sx + (ev.rawX - tx).roundToInt()).coerceIn(0, max(0, sw - dp(80)))
+                    p.y = (sy + (ev.rawY - ty).roundToInt()).coerceIn(0, max(0, sh - dp(40)))
                     wm.updateViewLayout(v, p)
                     true
                 }
@@ -845,22 +1083,18 @@ class OverlayService : Service() {
         }
     }
 
-    private fun setStatus(s: String) {
-        if (::statusText.isInitialized) statusText.text = s
-    }
-
     private fun chip(t: String, bg: String, fg: String, bold: Boolean, click: () -> Unit) = TextView(uiCtx).apply {
         text = t
         setTextColor(Color.parseColor(fg))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         if (bold) typeface = Typeface.DEFAULT_BOLD
         background = pill(bg, bg)
-        setPadding(dp(9), dp(5), dp(9), dp(5))
+        setPadding(dp(9), dp(4), dp(9), dp(4))
         setOnClickListener { click() }
     }
 
     private fun pill(fill: String, stroke: String) = GradientDrawable().apply {
-        cornerRadius = dp(8).toFloat()
+        cornerRadius = dp(99).toFloat()
         setColor(Color.parseColor(fill))
         setStroke(dp(1), Color.parseColor(stroke))
     }
@@ -884,15 +1118,40 @@ class OverlayService : Service() {
     private fun dp(v: Int) = (v * uiCtx.resources.displayMetrics.density).roundToInt()
 
     private fun buildNotif(): Notification {
-        val stopPending = PendingIntent.getService(
+        val pFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+
+        val toggleBarPending = PendingIntent.getService(
             this, 1,
-            Intent(this, OverlayService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            Intent(this, OverlayService::class.java).apply { action = ACTION_TOGGLE_BAR },
+            pFlags
         )
+        val toggleAutoPending = PendingIntent.getService(
+            this, 2,
+            Intent(this, OverlayService::class.java).apply { action = ACTION_TOGGLE_AUTO },
+            pFlags
+        )
+        val stopPending = PendingIntent.getService(
+            this, 3,
+            Intent(this, OverlayService::class.java).apply { action = ACTION_STOP },
+            pFlags
+        )
+        val openAppPending = PendingIntent.getActivity(
+            this, 4,
+            Intent(this, MainActivity::class.java),
+            pFlags
+        )
+
+        val barActionLabel = if (barHidden) "バー表示" else "バーを隠す"
+        val autoActionLabel = if (autoMode) "一時停止" else "自動再開"
+        val stateDesc = if (autoMode) "画面全体の英語→日本語を自動翻訳中" else "一時停止中"
+
         return Notification.Builder(this, CH_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentTitle("画面翻訳 稼働中")
-            .setContentText("通知の「終了」からいつでも閉じられます")
+            .setContentTitle("画面翻訳 (" + (if (barHidden) "バー非表示" else "バー表示中") + ")")
+            .setContentText(stateDesc)
+            .setContentIntent(openAppPending)
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_view, barActionLabel, toggleBarPending).build())
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_media_pause, autoActionLabel, toggleAutoPending).build())
             .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "終了", stopPending).build())
             .setOngoing(true)
             .build()
@@ -908,74 +1167,104 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         autoMode = false
         handler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
+        try { recognizer.close() } catch (_: Exception) {}
+        try { mlTranslator?.close() } catch (_: Exception) {}
+        lensView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         panelView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        roiView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         releaseProjection()
         super.onDestroy()
     }
 }
 
-class SimpleRoiView(context: Context) : View(context) {
-    var editing = false
-    var onChange: ((Int, Int, Int, Int) -> Unit)? = null
-
+class LensOverlayView(context: Context) : View(context) {
     private val d = context.resources.displayMetrics.density
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private var items: List<TranslatedOverlayItem> = emptyList()
+    private val loc = IntArray(2)
+    private val boxRect = RectF()
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.argb(36, 56, 189, 248)
+        color = Color.rgb(10, 15, 26)
     }
-    private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.parseColor("#38BDF8")
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * d
+        color = Color.argb(140, 56, 189, 248)
     }
-    private val rect = RectF()
-    private var lx = 0f; var ly = 0f; var corner = false
+    private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+    }
+
+    fun setItems(newItems: List<TranslatedOverlayItem>) {
+        items = newItems
+        invalidate()
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val p = 1.5f * d
-        rect.set(p, p, width - p, height - p)
-        if (editing) {
-            canvas.drawRoundRect(rect, 8f * d, 8f * d, fill)
-            stroke.strokeWidth = 2.5f * d
-            stroke.color = Color.parseColor("#38BDF8")
-            canvas.drawRoundRect(rect, 8f * d, 8f * d, stroke)
-            val r = 11f * d
-            canvas.drawCircle(width - r - p, height - r - p, r, dot)
-        } else {
-            stroke.strokeWidth = 1.5f * d
-            stroke.color = Color.argb(145, 56, 189, 248)
-            canvas.drawRoundRect(rect, 8f * d, 8f * d, stroke)
-        }
-    }
+        if (items.isEmpty()) return
+        getLocationOnScreen(loc)
+        val ox = loc[0].toFloat()
+        val oy = loc[1].toFloat()
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (!editing) return false
-        val zone = 44f * d
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                lx = event.rawX; ly = event.rawY
-                corner = event.x >= width - zone && event.y >= height - zone
-                return true
+        for (item in items) {
+            val vx = item.screenRect.left - ox
+            val vy = item.screenRect.top - oy
+            val vw = item.screenRect.width()
+            val vh = item.screenRect.height()
+
+            if (vy + vh < 0f || vy > height || vx + vw < 0f || vx > width) continue
+
+            val singleLineH = vh / max(1, item.lineCount).toFloat()
+            val baseTextSize = (singleLineH * 0.68f).coerceIn(11f * d, 19f * d)
+            val maxRightSpan = max(48f * d, width - vx - 6f * d)
+            val availWidth = min(maxRightSpan, max(vw, 130f * d))
+                .roundToInt()
+                .coerceAtLeast((48f * d).roundToInt())
+
+            textPaint.textSize = baseTextSize
+            var layout = StaticLayout.Builder
+                .obtain(item.japanese, 0, item.japanese.length, textPaint, availWidth)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(0f, 1.08f)
+                .setIncludePad(false)
+                .build()
+
+            if (layout.height > vh * 1.45f && baseTextSize > 11.5f * d) {
+                textPaint.textSize = max(10.5f * d, baseTextSize * 0.82f)
+                layout = StaticLayout.Builder
+                    .obtain(item.japanese, 0, item.japanese.length, textPaint, availWidth)
+                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setLineSpacing(0f, 1.06f)
+                    .setIncludePad(false)
+                    .build()
             }
-            MotionEvent.ACTION_MOVE -> {
-                val dx = (event.rawX - lx).roundToInt()
-                val dy = (event.rawY - ly).roundToInt()
-                if (dx != 0 || dy != 0) {
-                    lx = event.rawX; ly = event.rawY
-                    if (corner) onChange?.invoke(0, 0, dx, dy) else onChange?.invoke(dx, dy, 0, 0)
-                }
-                return true
+
+            var maxLineW = 0f
+            for (i in 0 until layout.lineCount) {
+                maxLineW = max(maxLineW, layout.getLineWidth(i))
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                corner = false
-                return true
-            }
+
+            val padH = 5f * d
+            val padV = 3f * d
+            val left = max(2f * d, vx - padH * 0.4f)
+            val top = max(2f * d, vy - padV * 0.3f)
+            val right = min(width - 2f * d, left + max(vw, maxLineW + padH * 2f))
+            val bottom = min(height - 2f * d, top + max(vh * 0.92f, layout.height + padV * 2f))
+
+            boxRect.set(left, top, right, bottom)
+            canvas.drawRoundRect(boxRect, 6f * d, 6f * d, bgPaint)
+            canvas.drawRoundRect(boxRect, 6f * d, 6f * d, borderPaint)
+
+            canvas.save()
+            canvas.translate(left + padH, top + padV)
+            layout.draw(canvas)
+            canvas.restore()
         }
-        return super.onTouchEvent(event)
     }
 }
