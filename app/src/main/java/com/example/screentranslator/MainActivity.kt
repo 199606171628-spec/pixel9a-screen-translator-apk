@@ -238,7 +238,72 @@ object EnglishFilter {
             }
             flushAcc()
         }
-        return results
+
+        // 近接する細切れのボックスを1つの段落・行として結合（マージ処理）
+        return mergeNearbyRegions(results)
+    }
+
+    private fun mergeNearbyRegions(raw: List<DetectedRegion>): List<DetectedRegion> {
+        if (raw.size <= 1) return raw
+
+        val items = raw.sortedWith(compareBy<DetectedRegion>({ it.screenRect.top }, { it.screenRect.left })).toMutableList()
+        var mergedAny = true
+        while (mergedAny) {
+            mergedAny = false
+            var i = 0
+            while (i < items.size) {
+                var j = i + 1
+                while (j < items.size) {
+                    val a = items[i]
+                    val b = items[j]
+                    val ra = a.screenRect
+                    val rb = b.screenRect
+
+                    val avgLineH = max(
+                        12f,
+                        min(ra.height() / max(1, a.lineCount), rb.height() / max(1, b.lineCount))
+                    )
+
+                    // 同じ行で横方向に近接しているか
+                    val overlapY = min(ra.bottom, rb.bottom) - max(ra.top, rb.top)
+                    val sameRow = overlapY > avgLineH * 0.35f
+                    val gapX = max(0f, max(ra.left - rb.right, rb.left - ra.right))
+                    val closeHorizontal = sameRow && gapX <= avgLineH * 2.2f
+
+                    // 上下方向に近接し、横位置が重なっている（または左揃えに近い）か
+                    val overlapX = min(ra.right, rb.right) - max(ra.left, rb.left)
+                    val gapY = max(0f, max(ra.top - rb.bottom, rb.top - ra.bottom))
+                    val alignedX = overlapX > min(ra.width(), rb.width()) * 0.2f || abs(ra.left - rb.left) <= avgLineH * 2.5f
+                    val closeVertical = !sameRow && gapY <= avgLineH * 0.9f && alignedX
+
+                    if (closeHorizontal || closeVertical) {
+                        val unionRect = RectF(
+                            min(ra.left, rb.left),
+                            min(ra.top, rb.top),
+                            max(ra.right, rb.right),
+                            max(ra.bottom, rb.bottom)
+                        )
+                        val combinedText = if (closeHorizontal) {
+                            if (ra.left <= rb.left) a.english + " " + b.english else b.english + " " + a.english
+                        } else {
+                            if (ra.top <= rb.top) a.english + " " + b.english else b.english + " " + a.english
+                        }
+                        val newLines = if (closeHorizontal) {
+                            max(a.lineCount, b.lineCount)
+                        } else {
+                            a.lineCount + b.lineCount
+                        }
+                        items[i] = DetectedRegion(combinedText.trim(), unionRect, newLines)
+                        items.removeAt(j)
+                        mergedAny = true
+                    } else {
+                        j++
+                    }
+                }
+                i++
+            }
+        }
+        return items
     }
 }
 
@@ -440,7 +505,7 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "画面翻訳 v2.0"
+            text = "画面翻訳 v2.1"
             setTextColor(Color.parseColor("#F8FAFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             typeface = Typeface.DEFAULT_BOLD
@@ -1188,12 +1253,13 @@ class LensOverlayView(context: Context) : View(context) {
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.rgb(10, 15, 26)
+        // 不透明度を95% (alpha 242) まで上げて背後の英文が透けにくくする
+        color = Color.argb(242, 8, 12, 22)
     }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1f * d
-        color = Color.argb(140, 56, 189, 248)
+        strokeWidth = 1.2f * d
+        color = Color.argb(185, 56, 189, 248)
     }
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -1250,19 +1316,22 @@ class LensOverlayView(context: Context) : View(context) {
                 maxLineW = max(maxLineW, layout.getLineWidth(i))
             }
 
-            val padH = 5f * d
-            val padV = 3f * d
-            val left = max(2f * d, vx - padH * 0.4f)
-            val top = max(2f * d, vy - padV * 0.3f)
-            val right = min(width - 2f * d, left + max(vw, maxLineW + padH * 2f))
-            val bottom = min(height - 2f * d, top + max(vh * 0.92f, layout.height + padV * 2f))
+            // 元の英文の1行目からしっかり覆うように余白を広めに確保し、左上に合わせる
+            val padH = 8f * d
+            val padTop = 6f * d
+            val padBottom = 6f * d
+            val coverTopOffset = 4f * d
+            val left = max(2f * d, vx - padH * 0.6f)
+            val top = max(2f * d, vy - padTop - coverTopOffset)
+            val right = min(width - 2f * d, left + max(vw + padH * 1.2f, maxLineW + padH * 2f))
+            val bottom = min(height - 2f * d, top + max(vh + padTop + padBottom + coverTopOffset, layout.height + padTop + padBottom))
 
             boxRect.set(left, top, right, bottom)
-            canvas.drawRoundRect(boxRect, 6f * d, 6f * d, bgPaint)
-            canvas.drawRoundRect(boxRect, 6f * d, 6f * d, borderPaint)
+            canvas.drawRoundRect(boxRect, 8f * d, 8f * d, bgPaint)
+            canvas.drawRoundRect(boxRect, 8f * d, 8f * d, borderPaint)
 
             canvas.save()
-            canvas.translate(left + padH, top + padV)
+            canvas.translate(left + padH, top + padTop)
             layout.draw(canvas)
             canvas.restore()
         }
